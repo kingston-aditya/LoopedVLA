@@ -14,6 +14,7 @@ import torch
 from torch import distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
+from tqdm import tqdm
 
 from prefix_data import add_options, build_data, options
 from model import MODEL_ID, MODEL_REVISION, Config, Policy, autocast, load_trainable, masked_loss, trainable_state
@@ -158,51 +159,56 @@ def run(args, device, world, rank_id, start):
     epoch, batch_offset = divmod(step, per_epoch)
     initial_step = step
     update_start = time.monotonic()
-    while step < args.steps and not expired():
-        sampler.set_epoch(epoch)
-        indices = list(itertools.islice(iter(sampler), batch_offset * samples_per_rank,
-                                        per_epoch * samples_per_rank))
-        loader = DataLoader(data, batch_size=args.batch, sampler=indices, collate_fn=collate,
-                            num_workers=args.workers, pin_memory=device.type == "cuda",
-                            multiprocessing_context="spawn" if args.workers else None)
-        for microstep, (images, text, state, actions, mask) in enumerate(loader):
-            position = microstep % args.grad_accum
-            if position == 0:
-                if expired():
+    with tqdm(total=max(args.steps, step), initial=step, desc=args.objective, unit="update",
+              disable=rank_id != 0, dynamic_ncols=True) as progress:
+        while step < args.steps and not expired():
+            sampler.set_epoch(epoch)
+            indices = list(itertools.islice(iter(sampler), batch_offset * samples_per_rank,
+                                            per_epoch * samples_per_rank))
+            loader = DataLoader(data, batch_size=args.batch, sampler=indices, collate_fn=collate,
+                                num_workers=args.workers, pin_memory=device.type == "cuda",
+                                multiprocessing_context="spawn" if args.workers else None)
+            for microstep, (images, text, state, actions, mask) in enumerate(loader):
+                position = microstep % args.grad_accum
+                if position == 0:
+                    if expired():
+                        break
+                    optimizer.zero_grad(set_to_none=True)
+                    update_loss = torch.zeros((), device=device)
+                last_microbatch = position == args.grad_accum - 1
+                sync_context = policy.no_sync() if world > 1 and not last_microbatch else nullcontext()
+                state, actions, mask = (x.to(device, non_blocking=True) for x in (state, actions, mask))
+                with sync_context:
+                    with autocast(device):
+                        predictions = policy(images, text, state, v, a)
+                        loss = torch.stack([masked_loss(y, actions, mask)
+                                            for y in predictions.values()]).mean() / args.grad_accum
+                    loss.backward()
+                update_loss += loss.detach()
+                if not last_microbatch:
+                    continue
+                norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+                optimizer.step()
+                step += 1
+                if step % args.log_every == 0:
+                    avg = update_loss
+                    if world > 1:
+                        dist.all_reduce(avg)
+                        avg /= world
+                    if rank_id == 0:
+                        seconds = time.monotonic() - update_start
+                        loss_value = avg.item()
+                        progress.set_postfix(loss=f"{loss_value:.4f}", refresh=False)
+                        progress.write(json.dumps(dict(step=step, loss=loss_value, grad_norm=norm.item(),
+                                              updates_per_s=(step-initial_step) / seconds,
+                                              examples_per_s=(step-initial_step) * world * samples_per_rank /
+                                              seconds)))
+                progress.update(1)
+                if step % args.save_every == 0:
+                    save()
+                if step >= args.steps:
                     break
-                optimizer.zero_grad(set_to_none=True)
-                update_loss = torch.zeros((), device=device)
-            last_microbatch = position == args.grad_accum - 1
-            sync_context = policy.no_sync() if world > 1 and not last_microbatch else nullcontext()
-            state, actions, mask = (x.to(device, non_blocking=True) for x in (state, actions, mask))
-            with sync_context:
-                with autocast(device):
-                    predictions = policy(images, text, state, v, a)
-                    loss = torch.stack([masked_loss(y, actions, mask)
-                                        for y in predictions.values()]).mean() / args.grad_accum
-                loss.backward()
-            update_loss += loss.detach()
-            if not last_microbatch:
-                continue
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-            optimizer.step()
-            step += 1
-            if step % args.log_every == 0:
-                avg = update_loss
-                if world > 1:
-                    dist.all_reduce(avg)
-                    avg /= world
-                if rank_id == 0:
-                    seconds = time.monotonic() - update_start
-                    print(json.dumps(dict(step=step, loss=avg.item(), grad_norm=norm.item(),
-                                          updates_per_s=(step-initial_step) / seconds,
-                                          examples_per_s=(step-initial_step) * world * samples_per_rank /
-                                          seconds)), flush=True)
-            if step % args.save_every == 0:
-                save()
-            if step >= args.steps:
-                break
-        epoch, batch_offset = epoch + 1, 0
+            epoch, batch_offset = epoch + 1, 0
     save()
     if rank_id == 0:
         print(json.dumps(dict(step=step, stop="steps" if step >= args.steps else "wall_time",
