@@ -12,7 +12,8 @@ for objective in final anytime; do
   if [[ -f "$out/$objective/last.pt" ]]; then
     resume=(--resume)
   fi
-  torchrun --standalone --nproc-per-node=4 train.py \
+  python -m accelerate.commands.launch --multi_gpu --num_machines 1 --num_processes 4 \
+    --mixed_precision bf16 --dynamo_backend no train.py \
     --data "$data" --out "$out/$objective" --objective "$objective" \
     --hours 4.5 "${resume[@]}" "$@"
 done

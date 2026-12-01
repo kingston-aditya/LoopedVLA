@@ -34,7 +34,7 @@ python evaluate.py --data "$DATA" --checkpoint runs/pilot/anytime/last.pt \
 
 Add `--action-manifest /path/to/actions.jsonl` to training to use manifested labels. Evaluation reloads the loader settings from the checkpoint. If the files move, pass `--loader` or `--action-manifest` to evaluation with the new paths.
 
-The trainer hashes episode IDs for a reproducible train/validation split, after the loader applies its label selection. Validation uses whole held-out episodes and the configured `unseen` caption pool. Change the pools with `--train-captions` and `--val-captions` when needed. The final-depth and anytime objectives share the split and maximum depth. The launcher still has a 4.5-hour budget per objective. Measure throughput in the pilot before selecting the matched full-run step cap.
+The trainer hashes episode IDs for a reproducible train/validation split, after the loader applies its label selection. Validation uses whole held-out episodes and the configured `unseen` caption pool. Change the pools with `--train-captions` and `--val-captions` when needed. The final-depth and anytime objectives share the split and maximum depth. The launcher uses Accelerate with four GPU processes and BF16. It has a 4.5-hour budget per objective. Measure throughput in the pilot before selecting the matched full-run step cap.
 
 The effective batch is `--batch × GPU count × --grad-accum`. With four GPUs, `--batch 2 --grad-accum 2` gives 16 examples per optimizer update. Step limits, logging, and checkpoint intervals count optimizer updates. The default accumulation is 1.
 
