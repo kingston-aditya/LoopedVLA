@@ -18,6 +18,21 @@ from tqdm import tqdm
 from prefix_data import add_options, build_data, options
 from model import MODEL_ID, MODEL_REVISION, Config, Policy, load_trainable, masked_loss, trainable_state
 
+import sys
+import pdb as pdb_original
+
+class ForkedPdb(pdb_original.Pdb):
+    """A Pdb subclass that may be used
+    from a forked multiprocessing child
+    """
+    def interaction(self, *args, **kwargs):
+        _stdin = sys.stdin
+        try:
+            sys.stdin = open('/dev/stdin')
+            pdb_original.Pdb.interaction(self, *args, **kwargs)
+        finally:
+            sys.stdin = _stdin
+
 
 def depths(value):
     try:
@@ -173,7 +188,10 @@ def run(args, accelerator, start):
                                 multiprocessing_context="spawn" if args.workers else None)
             if first_batch:
                 stage(rank_id, f"Reading first batch with {args.workers} loader workers")
+
+            print("microstep starting")
             for microstep, (images, text, state, actions, mask) in enumerate(loader):
+                ForkedPdb().set_trace()
                 if first_batch:
                     stage(rank_id, "First batch ready. Running forward and backward passes")
                     first_batch = False
