@@ -56,6 +56,7 @@ def main():
     add_common(p)
     p.add_argument("--data", required=True)
     p.add_argument("--batch", type=positive, default=4)
+    p.add_argument("--loader", type=Path, help="path to a relocated dataloader file")
     p.add_argument("--action-manifest", type=Path, help="relocated copy of the training manifest")
     p.add_argument("--max-batches", type=positive)
     p.add_argument("--latency-repeats", type=int, default=20)
@@ -66,6 +67,8 @@ def main():
     device = torch.device(args.device)
     model, settings = load_policy(args.checkpoint, device)
     data_options = dict(settings["data"])
+    if args.loader:
+        data_options["loader_path"] = str(args.loader.resolve())
     if args.action_manifest:
         if not data_options["action_manifest"]:
             p.error("This checkpoint was trained with native targets")

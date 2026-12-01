@@ -1,6 +1,7 @@
 """Connect the user's DominoVLADataset to the looped VLA."""
 import hashlib
 import importlib
+import sys
 import json
 import math
 from pathlib import Path
@@ -12,7 +13,8 @@ from torch.utils.data import Subset
 
 
 def add_options(p, positive):
-    p.add_argument("--loader-module", default="dataloaders.domino_vla_dataloader")
+    p.add_argument("--loader", type=Path, default=Path("dataloaders/domino_vla_dataloader.py"),
+                   help="path to your DOMINO VLA dataloader file")
     p.add_argument("--source", choices=["auto", "zip", "extracted"], default="auto")
     p.add_argument("--action-manifest", type=Path)
     p.add_argument("--num-frames", type=positive, default=8)
@@ -27,7 +29,7 @@ def add_options(p, positive):
 
 
 def options(args):
-    return dict(loader_module=args.loader_module, source=args.source,
+    return dict(loader_path=str(args.loader.resolve()), source=args.source,
                 action_manifest=str(args.action_manifest.resolve()) if args.action_manifest else None,
                 num_frames=args.num_frames, frame_stride=args.frame_stride,
                 action_horizon=args.chunk, action_dim=args.action_dim,
@@ -38,7 +40,16 @@ def options(args):
 
 def build_data(root, split, config):
     cfg = dict(config)
-    loader = importlib.import_module(cfg.pop("loader_module"))
+    path = Path(cfg.pop("loader_path"))
+    if not path.is_file() or path.suffix != ".py":
+        raise ValueError(f"Pass --loader with the path to your dataloader .py file: {path}")
+    # Make the sibling domino_dataloader module importable, including in workers.
+    directory = str(path.parent)
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    loader = importlib.import_module(path.stem)
+    if Path(loader.__file__).resolve() != path.resolve():
+        raise ImportError(f"Another module shadows your dataloader: {loader.__file__}")
     seed, limit = cfg.pop("seed"), cfg.pop("max_demos")
     train_pool, val_pool = cfg.pop("train_captions"), cfg.pop("val_captions")
     image_size = cfg.pop("image_size")

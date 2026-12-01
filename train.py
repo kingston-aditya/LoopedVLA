@@ -6,6 +6,7 @@ import math
 import os
 import random
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -50,7 +51,9 @@ def parser():
     p.add_argument("--action-depths", type=depths, default=(1, 2, 4))
     p.add_argument("--steps", type=positive, default=6000)
     p.add_argument("--hours", type=float, default=4.5)
-    p.add_argument("--batch", type=positive, default=4, help="per GPU")
+    p.add_argument("--batch", type=positive, default=4, help="microbatch per GPU")
+    p.add_argument("--grad-accum", type=positive, default=1,
+                   help="microbatches per optimizer update")
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--save-every", type=positive, default=250)
     p.add_argument("--log-every", type=positive, default=25)
@@ -97,14 +100,14 @@ def run(args, device, world, rank_id, start):
     data_options = options(args)
     data, collate, signature = build_data(args.data, "train", data_options)
     settings = dict(objective=args.objective, vlm=args.vlm_depths, action=args.action_depths,
-                    batch=args.batch, world=world, lr=args.lr, data=data_options,
+                    batch=args.batch, grad_accum=args.grad_accum, world=world, lr=args.lr, data=data_options,
                     signature=signature)
     cfg = Config(model_id=args.model_id, revision=args.revision or (MODEL_REVISION if args.model_id == MODEL_ID else "main"),
                  vlm_layers=args.vlm_layers,
                  rank=args.rank, chunk=args.chunk, tiny=args.tiny, width=32 if args.tiny else 256,
                  state_dim=0, action_dim=collate.action_dim)
     if saved:
-        if settings != saved["settings"]:
+        if settings != dict({"grad_accum": 1}, **saved["settings"]):
             raise ValueError("Resume requires matching objectives, data, seed, LR and batch layout")
         if cfg.revision == "main":
             cfg.revision = saved["config"]["revision"]
@@ -124,15 +127,16 @@ def run(args, device, world, rank_id, start):
         optimizer.load_state_dict(saved["optimizer"])
     sampler = DistributedSampler(data, num_replicas=world, rank=rank_id,
                                  seed=args.seed, shuffle=True, drop_last=True)
-    per_epoch = len(sampler) // args.batch
+    samples_per_rank = args.batch * args.grad_accum
+    per_epoch = len(sampler) // samples_per_rank
     if not per_epoch:
-        raise ValueError("Training split is smaller than one global batch")
+        raise ValueError("Training split is smaller than one effective global batch")
     v, a = args.vlm_depths, args.action_depths
     if args.objective == "final":
         v, a = v[-1:], a[-1:]
     if rank_id == 0:
         args.out.mkdir(parents=True, exist_ok=True)
-        print(json.dumps(dict(train_samples=len(data), world=world, steps_per_epoch=per_epoch,
+        print(json.dumps(dict(train_samples=len(data), world=world, steps_per_epoch=per_epoch, effective_batch=samples_per_rank * world,
                               trainable=sum(x.numel() for x in model.parameters() if x.requires_grad),
                               config=asdict(cfg))), flush=True)
 
@@ -156,26 +160,35 @@ def run(args, device, world, rank_id, start):
     update_start = time.monotonic()
     while step < args.steps and not expired():
         sampler.set_epoch(epoch)
-        indices = list(itertools.islice(iter(sampler), batch_offset * args.batch,
-                                        per_epoch * args.batch))
+        indices = list(itertools.islice(iter(sampler), batch_offset * samples_per_rank,
+                                        per_epoch * samples_per_rank))
         loader = DataLoader(data, batch_size=args.batch, sampler=indices, collate_fn=collate,
                             num_workers=args.workers, pin_memory=device.type == "cuda",
                             multiprocessing_context="spawn" if args.workers else None)
-        for images, text, state, actions, mask in loader:
-            if expired():
-                break
+        for microstep, (images, text, state, actions, mask) in enumerate(loader):
+            position = microstep % args.grad_accum
+            if position == 0:
+                if expired():
+                    break
+                optimizer.zero_grad(set_to_none=True)
+                update_loss = torch.zeros((), device=device)
+            last_microbatch = position == args.grad_accum - 1
+            sync_context = policy.no_sync() if world > 1 and not last_microbatch else nullcontext()
             state, actions, mask = (x.to(device, non_blocking=True) for x in (state, actions, mask))
-            optimizer.zero_grad(set_to_none=True)
-            with autocast(device):
-                predictions = policy(images, text, state, v, a)
-                loss = torch.stack([masked_loss(y, actions, mask)
-                                    for y in predictions.values()]).mean()
-            loss.backward()
+            with sync_context:
+                with autocast(device):
+                    predictions = policy(images, text, state, v, a)
+                    loss = torch.stack([masked_loss(y, actions, mask)
+                                        for y in predictions.values()]).mean() / args.grad_accum
+                loss.backward()
+            update_loss += loss.detach()
+            if not last_microbatch:
+                continue
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
             optimizer.step()
             step += 1
             if step % args.log_every == 0:
-                avg = loss.detach()
+                avg = update_loss
                 if world > 1:
                     dist.all_reduce(avg)
                     avg /= world
@@ -183,7 +196,7 @@ def run(args, device, world, rank_id, start):
                     seconds = time.monotonic() - update_start
                     print(json.dumps(dict(step=step, loss=avg.item(), grad_norm=norm.item(),
                                           updates_per_s=(step-initial_step) / seconds,
-                                          examples_per_s=(step-initial_step) * world * args.batch /
+                                          examples_per_s=(step-initial_step) * world * samples_per_rank /
                                           seconds)), flush=True)
             if step % args.save_every == 0:
                 save()
